@@ -51,6 +51,27 @@ node make-patch.mjs --build <instalador v0> --version 0 --out . --emit-hashes-on
   script tampoco los mete en ningún zip.
 - Los zips guardan rutas relativas con `/`; el launcher las normaliza a `\`.
 
+### Manifest firmado (desde 2026-12-16, launcher con `ManifestVerify.cpp`)
+
+- Además: `sha256.full=<64hex>`, `sha256.K=<64hex>` y, **como última línea**,
+  `signature=ed25519:<128hex>`. Mensaje firmado = `"REXMU-PC-MANIFEST-V1\n"` + todo
+  lo anterior a la firma, sin `\r` (un CRLF no la rompe; agregar algo después sí).
+- El launcher **nuevo** rechaza un `version.txt` sin firma válida y no baja ningún zip
+  sin su `sha256` firmado (un `patch.K` sin huella se ignora y baja el full).
+- El launcher **viejo** solo lee `latest`/`full`/`patch.*` e ignora el resto: el mismo
+  archivo firmado le sirve igual (lo prueba `node tools/test-manifest-sign.mjs`).
+  Por eso las keys son `sha256.K` y no `patch.K.sha256` (el parser viejo la tomaría
+  como un `patch.K`).
+- Clave privada: `~/Desktop/rex-project/secure/rex-pc-manifest-ed25519.pem`, **nunca**
+  en el repo. Se pasa con `--key <pem>` o `REX_MANIFEST_KEY_FILE`. Generarla una vez:
+  `node tools/gen-manifest-key.mjs --out ~/Desktop/rex-project/secure --header <ManifestKey.h del launcher>`.
+- Firmar/verificar un `version.txt` existente (p. ej. el live, sin rearmar zips):
+  `node tools/manifest-sign.mjs sign --in version.txt --zips-dir <zips bajados> --key <pem>` y
+  `node tools/manifest-sign.mjs verify --in version.txt --pub-file <...pub.hex>`.
+- Espejo: `--mirror-base-url https://dl2.rexmu.online/patches` escribe además
+  `version-mirror.txt` (mismas huellas, URLs del espejo, firmado aparte). El espejo ya
+  **no** puede reescribir URLs por su cuenta (rompería la firma): se publica ese archivo.
+
 ## Uso
 
 Flujo recomendado (por hashes, sin carpetas de referencia en disco):
@@ -62,8 +83,13 @@ node make-patch.mjs \
   --out             <dir salida> \
   --baseline-hashes hashes-v0.json \
   --mirror-hashes   hashes-v{N-1}.json \
-  --prev-manifest   version.txt(anterior)
+  --prev-manifest   version.txt(anterior) \
+  --key             ~/Desktop/rex-project/secure/rex-pc-manifest-ed25519.pem \
+  [--prev-zips-dir  <PatchK.zip historicos>] [--mirror-base-url https://dl2.rexmu.online/patches]
 ```
+
+Sin `--key` (ni `REX_MANIFEST_KEY_FILE`) el script se niega a seguir, salvo `--unsigned`
+(solo pruebas).
 
 También se puede diferenciar contra carpetas completas con `--mirror <dir>` /
 `--baseline <dir>` (mutuamente excluyentes con sus variantes `-hashes`).

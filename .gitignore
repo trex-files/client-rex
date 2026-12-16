@@ -81,3 +81,7 @@ patch-out/
 .bak-*/
 *.ssemu-legacy
 *.pre-*.bak
+
+# Claves de firma del manifest: NUNCA en el repo (viven en ~/Desktop/rex-project/secure/)
+*.pem
+*.key
