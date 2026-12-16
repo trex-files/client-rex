@@ -13,6 +13,10 @@
 //   - el launcher excluye SIEMPRE Launcher.exe y config.ini al aplicar, asi
 //     que este script tampoco los mete en ningun zip (mismo kExcluded).
 //   - los zips guardan rutas relativas con '/'; el launcher las normaliza a '\'.
+//   - [2026-12-16] manifest FIRMADO (launcher nuevo, ver manifest-sign.mjs):
+//       sha256.full=<64hex>  sha256.K=<64hex>  y al final signature=ed25519:<128hex>.
+//     El launcher viejo ignora esas keys (solo lee latest/full/patch.*), asi que el
+//     mismo version.txt firmado sirve para los dos.
 //
 // NO soporta borrado de archivos (un asset retirado del build queda huerfano en
 // el cliente del usuario) — limitacion conocida del pipeline actual. Evitar
@@ -46,6 +50,17 @@
 //                           baseline hashes-v0.json una vez); no arma zips.
 //   --dry-run               calcula y reporta, no escribe nada.
 //
+// Firma (obligatoria salvo --unsigned):
+//   --key <pem>             clave PRIVADA Ed25519 (o env REX_MANIFEST_KEY_FILE). Vive en
+//                           ~/Desktop/rex-project/secure/, NUNCA en el repo.
+//   --unsigned              no firmar (solo pruebas: el launcher nuevo RECHAZA el manifest).
+//   --prev-zips-dir <dir>   carpeta con PatchK.zip historicos: si el --prev-manifest no
+//                           trae sha256.K, se calcula de ahi (verificando crc/size). Un
+//                           patch.K sin sha256 el launcher nuevo lo ignora y baja el full.
+//   --mirror-base-url <url> ademas escribe version-mirror.txt (mismo contenido con las
+//                           URLs bajo esta base, firmado aparte) para el espejo
+//                           (https://dl2.rexmu.online/mu-pc/version.txt).
+//
 // En cada corrida normal SIEMPRE se emite tambien hashes-v{N}.json (el cache de
 // hashes de esta version) — commitearlo en git para el diff de la siguiente.
 //
@@ -59,6 +74,10 @@ import {
   mkdirSync, existsSync, rmSync,
 } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
+import {
+  loadPrivateKey, signManifestText, verifyManifestText, addMissingHashes, rawPublicKeyHex,
+} from './manifest-sign.mjs';
+import { createPublicKey } from 'node:crypto';
 
 // --- parseo de argumentos ---------------------------------------------------
 
@@ -68,7 +87,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) continue;
     const key = a.slice(2);
-    const flags = new Set(['dry-run', 'emit-hashes-only']);
+    const flags = new Set(['dry-run', 'emit-hashes-only', 'unsigned']);
     if (flags.has(key)) { args[key] = true; continue; }
     const val = argv[++i];
     if (val === undefined) fail(`Missing value for --${key}`);
@@ -270,7 +289,8 @@ function makeZip(rootDir, relPaths, zipPath) {
   const buf = readFileSync(absZip);
   // crc32 >>> 0 para forzar unsigned; 8 hex, igual que espera strtoul(...,16).
   const crc = (crc32(buf) >>> 0).toString(16).padStart(8, '0');
-  return { crc32: crc, size: buf.length };
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  return { crc32: crc, size: buf.length, sha256 };
 }
 
 // --- parseo/merge del manifest previo --------------------------------------
@@ -285,6 +305,16 @@ function parsePrevPatches(text) {
     if (m) patches.set(parseInt(m[1], 10), m[2].trim());
   }
   return patches;
+}
+
+// [2026-12-16] Extrae las sha256.K (numericas) de un version.txt previo: Map<K, hex>.
+function parsePrevShas(text) {
+  const shas = new Map();
+  for (const raw of text.split(/\r?\n/)) {
+    const m = raw.trim().match(/^sha256\.(\d+)\s*=\s*([0-9a-fA-F]{64})\s*$/);
+    if (m) shas.set(parseInt(m[1], 10), m[2].toLowerCase());
+  }
+  return shas;
 }
 
 // --- main -------------------------------------------------------------------
@@ -311,6 +341,23 @@ if (version < 1 && !args['emit-hashes-only']) {
 }
 
 const baseUrl = (args['base-url'] || 'https://dl.rexmu.online/patches').replace(/\/+$/, '');
+const mirrorBaseUrl = args['mirror-base-url'] ? args['mirror-base-url'].replace(/\/+$/, '') : null;
+
+// [2026-12-16] Clave de firma: se valida ANTES de armar zips de varios cientos de MB.
+let signingKey = null;
+if (!args['emit-hashes-only']) {
+  try {
+    signingKey = loadPrivateKey(args.key);
+  } catch (e) {
+    fail(e.message);
+  }
+  if (!signingKey && !args.unsigned) {
+    fail('falta la clave de firma: --key <pem> o REX_MANIFEST_KEY_FILE=<pem> ' +
+      '(o --unsigned para una prueba; el launcher nuevo rechaza un manifest sin firmar).');
+  }
+  if (signingKey) console.log(`make-patch: firmando con la clave publica ${rawPublicKeyHex(signingKey)}`);
+  else console.warn('make-patch: AVISO: --unsigned -> el launcher NUEVO va a rechazar este version.txt.');
+}
 
 const excludeBasenames = new Set(ALWAYS_EXCLUDED);
 if (args.exclude) {
@@ -404,9 +451,12 @@ if (patchFiles && patchFiles.length > 0) {
 
 // version.txt
 let prevPatches = new Map();
+let prevShas = new Map();
 if (args['prev-manifest']) {
   if (existsSync(args['prev-manifest'])) {
-    prevPatches = parsePrevPatches(readFileSync(args['prev-manifest'], 'utf8'));
+    const prevText = readFileSync(args['prev-manifest'], 'utf8');
+    prevPatches = parsePrevPatches(prevText);
+    prevShas = parsePrevShas(prevText);
   } else {
     // No silenciar un typo: sin las lineas patch.K historicas, un usuario
     // varias versiones atras no puede encadenar y no habria ninguna senal.
@@ -414,7 +464,10 @@ if (args['prev-manifest']) {
       `historical patch.K lines will NOT be carried into the new version.txt.`);
   }
 }
-if (patch) prevPatches.set(version, `${baseUrl}/Patch${version}.zip|${patch.crc32}|${patch.size}`);
+if (patch) {
+  prevPatches.set(version, `${baseUrl}/Patch${version}.zip|${patch.crc32}|${patch.size}`);
+  prevShas.set(version, patch.sha256);
+}
 
 const lines = [];
 lines.push('# RexMU Launcher — manifest de auto-update (generado por make-patch.mjs)');
@@ -427,10 +480,48 @@ lines.push(`full=${baseUrl}/FullPatch.zip|${full.crc32}|${full.size}`);
 for (const k of [...prevPatches.keys()].sort((a, b) => a - b)) {
   lines.push(`patch.${k}=${prevPatches.get(k)}`);
 }
-const manifest = lines.join('\n') + '\n';
-const manifestPath = join(args.out, 'version.txt');
-writeFileSync(manifestPath, manifest);
-console.log(`make-patch: wrote version.txt (latest=${version}, ${prevPatches.size} patch line(s))`);
+// [2026-12-16] Huellas SHA-256 (las lee solo el launcher nuevo; el viejo las ignora).
+lines.push('');
+lines.push('# Huellas SHA-256 de cada zip + firma Ed25519 (launcher nuevo). El launcher viejo las ignora.');
+lines.push(`sha256.full=${full.sha256}`);
+for (const k of [...prevShas.keys()].sort((a, b) => a - b)) {
+  if (prevPatches.has(k)) lines.push(`sha256.${k}=${prevShas.get(k)}`);
+}
+let manifest = lines.join('\n') + '\n';
+// patch.K historicos sin huella: calcularla de --prev-zips-dir si estan ahi.
+{
+  const { text, missing } = await addMissingHashes(manifest, args['prev-zips-dir'] || null);
+  manifest = text;
+  for (const id of missing) {
+    console.warn(`make-patch: AVISO: patch.${id} sin sha256 (pasar --prev-zips-dir con Patch${id}.zip): ` +
+      `el launcher nuevo no lo usa y baja el full.`);
+  }
+}
+function finish(text, name) {
+  let out = text;
+  if (signingKey) {
+    out = signManifestText(text, signingKey);
+    const check = verifyManifestText(out, createPublicKey(signingKey));
+    if (!check.ok) fail(`autoverificacion de la firma fallo (${name}): ${check.reason}`);
+  }
+  const p = join(args.out, name);
+  writeFileSync(p, out);
+  return p;
+}
+const manifestPath = finish(manifest, 'version.txt');
+console.log(`make-patch: wrote ${manifestPath} (latest=${version}, ${prevPatches.size} patch line(s), ` +
+  `${signingKey ? 'FIRMADO' : 'SIN FIRMAR'})`);
+if (mirrorBaseUrl) {
+  // Mismas lineas con las URLs bajo la base del espejo; los zips son los mismos bytes
+  // (mismas sha256), asi que el launcher acepta cualquiera de los dos origenes.
+  const mirrorText = manifest.split('\n').map((l) => {
+    const m = l.match(/^(full|patch\.\d+)=(.*)$/);
+    if (!m || !m[2].startsWith(baseUrl + '/')) return l;
+    return `${m[1]}=${mirrorBaseUrl}/${m[2].slice(baseUrl.length + 1)}`;
+  }).join('\n');
+  const mp = finish(mirrorText, 'version-mirror.txt');
+  console.log(`make-patch: wrote ${mp} (espejo: ${mirrorBaseUrl}) -> publicarlo como <espejo>/mu-pc/version.txt`);
+}
 
 // Cachear los hashes de ESTA version: en la siguiente se pasa como
 // --mirror-hashes para el diff incremental, sin guardar el arbol completo.
