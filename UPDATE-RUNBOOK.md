@@ -41,6 +41,14 @@ fila de estado se ve el origen: verde "Servidor Primario", naranja "Servidor Sec
 con las URLs reescritas. El espejo sólo usa una entrada si su crc32/size coincide con el primario.
 Para forzar la copia: `ssh -p 59698 root@45.7.229.115 /usr/local/bin/mu-pc-sync.py`.
 
+> **[2026-12-16] OBSOLETO / RIESGO.** Ese VPS se dio de baja el 2026-09-25 y la IP
+> `45.7.229.115` ya responde con un host ajeno (TLS autofirmado `CN=servidorpy`, 03/11/2026).
+> Los launchers ya instalados la siguen usando como espejo y solo validan CRC-32 (falsificable):
+> ver `mu-sourcecode` → `fase0/03-launcher.md`. El launcher nuevo (rama `fase0/launcher-firmado`)
+> usa `https://dl2.rexmu.online/mu-pc/version.txt` y exige manifest firmado (Ed25519) + SHA-256
+> por zip; el espejo se publica con el `version-mirror.txt` firmado que genera `make-patch.mjs
+> --mirror-base-url` (ya no se reescriben URLs a mano, eso rompería la firma).
+
 ### 1.2 Versión local instalada — el tracker
 `config.ini`, sección `[Launcher]`, clave `Version` (entero), en la carpeta de instalación.
 - Lee: `ClientConfig.cpp:34-37` (`GetPrivateProfileIntA("Launcher","Version",0,...)`; default 0).
